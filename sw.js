@@ -1,13 +1,5 @@
-const CACHE_NAME = "tuninghaning-v3";
-const ASSETS = [
-  "./",
-  "./index.html",
-  "./styles.css",
-  "./app.js",
-  "./manifest.json",
-  "./icon.svg",
-  "./icon-192.png",
-  "./icon-512.png",
+const CACHE_NAME = "tuninghaning-v4";
+const MEDIA_ASSETS = [
   "./audio/s6_low.mp3",
   "./audio/s6_high.mp3",
   "./audio/s5_low.mp3",
@@ -25,7 +17,7 @@ const ASSETS = [
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(MEDIA_ASSETS))
   );
   self.skipWaiting();
 });
@@ -46,10 +38,9 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
-  const isMedia = url.pathname.includes("/audio/") || /\.(mp3|png|svg)$/i.test(url.pathname);
+  const isAudio = url.pathname.includes("/audio/") && url.pathname.endsWith(".mp3");
 
-  if (isMedia) {
-    // Cache-first for static audio clips & icons
+  if (isAudio) {
     event.respondWith(
       caches.match(event.request).then((cached) => {
         if (cached) return cached;
@@ -65,16 +56,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for HTML/CSS/JS so updates apply immediately while keeping offline fallback
+  // Always fetch fresh HTML/CSS/JS from network (bypass stale cache)
   event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        if (response && response.status === 200 && response.type === "basic") {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
-        }
-        return response;
-      })
-      .catch(() => caches.match(event.request))
+    fetch(event.request, { cache: "no-store" }).catch(() => caches.match(event.request))
   );
 });

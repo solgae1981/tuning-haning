@@ -789,6 +789,21 @@
     rafId = requestAnimationFrame(analyzeFrame);
   }
 
+  function closeAudioContext() {
+    if (!audioCtx) return;
+    const oldCtx = audioCtx;
+    audioCtx = null;
+    outputLimiter = null;
+    decodedClipCache.clear();
+    try {
+      oldCtx.close().catch(() => {});
+    } catch (_) {}
+  }
+
+  function delayMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   async function startTuning() {
     if (isTuning) return;
 
@@ -804,15 +819,20 @@
       return;
     }
 
-    // Configure iOS audio session and unlock AudioContext synchronously inside click event
-    setAudioSessionType("play-and-record");
-    let ctx = ensureAudioContext();
-    unlockAudioOutput(ctx);
-
     btnTune.disabled = true;
     setStatus("마이크 권한을 확인하고 음성 안내를 준비하는 중입니다.");
 
     try {
+      // On iOS Safari, tear down any pre-existing playback AudioContext and reset
+      // audioSession to 'auto' BEFORE getUserMedia so iOS does not deadlock or silence VoiceOver.
+      if (IS_IOS) {
+        closeAudioContext();
+        setAudioSessionType("auto");
+      } else {
+        const preCtx = ensureAudioContext();
+        unlockAudioOutput(preCtx);
+      }
+
       // On iOS Safari, forcing echoCancellation:false disables VoiceProcessingIO and can
       // silence VoiceOver and speaker output globally. Use standard { audio: true } on iOS.
       const micConstraints = IS_IOS
@@ -831,19 +851,15 @@
 
       mediaStream = stream;
 
-      // Re-assert play-and-record after permission grant so iOS keeps loudspeaker + VoiceOver active
-      setAudioSessionType("play-and-record");
-
-      // Handle both 'suspended' and iOS-specific 'interrupted' state after permission dialog
-      if (ctx.state !== "running") {
-        await ctx.resume().catch(() => {});
+      // Kick iOS audioSession into 'play-and-record' AFTER getUserMedia resolves,
+      // then wait briefly for CoreAudio route switch to settle before creating AudioContext.
+      if (IS_IOS) {
+        setAudioSessionType("play-and-record");
+        await delayMs(120);
       }
+
+      const ctx = ensureAudioContext();
       if (ctx.state !== "running") {
-        try {
-          await ctx.close();
-        } catch (_) {}
-        audioCtx = null;
-        ctx = ensureAudioContext();
         await ctx.resume().catch(() => {});
       }
 
@@ -958,7 +974,10 @@
       mediaStream = null;
     }
 
-    // Release iOS play-and-record lock cleanly back to normal playback/auto routing
+    // On iOS, close the play-and-record AudioContext and reset audioSession cleanly
+    if (IS_IOS) {
+      closeAudioContext();
+    }
     setAudioSessionType("playback");
     setAudioSessionType("auto");
 
@@ -1040,8 +1059,14 @@
     if (isPlayingReference) stopReferenceSequence(true);
   });
 
-  // Register Service Worker for fast mobile loading & offline caching
+  // Register Service Worker and auto-reload once when a newer version takes over
   if ("serviceWorker" in navigator) {
+    let swReloading = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (swReloading) return;
+      swReloading = true;
+      window.location.reload();
+    });
     window.addEventListener("load", () => {
       navigator.serviceWorker.register("./sw.js").catch((err) => {
         logError("serviceWorker.register", err);
