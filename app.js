@@ -60,10 +60,13 @@
   ];
 
   // DOM elements
+  const mainControls = document.getElementById("main-controls");
   const btnInfo = document.getElementById("btn-info");
   const infoPanel = document.getElementById("info-panel");
+  const infoTitle = document.getElementById("info-title");
   const btnCopyEmail = document.getElementById("btn-copy-email");
   const btnCloseInfo = document.getElementById("btn-close-info");
+  const copyStatus = document.getElementById("copy-status");
   const radioInputs = Array.from(document.querySelectorAll('input[name="instrument"]'));
   const instrumentCards = Array.from(document.querySelectorAll("[data-instrument-card]"));
   const btnReference = document.getElementById("btn-reference");
@@ -624,6 +627,22 @@
     return { stringNum: target.num, status: "high", clipKey: `s${target.num}_high`, cents };
   }
 
+  function updateTuneVisual(text, mode = "waiting") {
+    tuneVisual.textContent = text;
+    tuneVisual.classList.toggle("is-adjust", mode === "adjust");
+    tuneVisual.classList.toggle("is-intune", mode === "intune");
+  }
+
+  function formatVisualTuningResult(result) {
+    if (result.status === "in_tune") {
+      return { text: `${result.stringNum}번줄 튜닝 완료`, mode: "intune" };
+    }
+    if (result.status === "low") {
+      return { text: `${result.stringNum}번줄보다 낮음`, mode: "adjust" };
+    }
+    return { text: `${result.stringNum}번줄보다 높음`, mode: "adjust" };
+  }
+
   // ---- Audio Feedback Playback (with automatic mic gating) ----
   function playFeedbackClip(clipKey) {
     if (!isTuning || !audioCtx) return;
@@ -742,6 +761,8 @@
             if (consistent.length >= 5 && consistent.length / collectedPitches.length >= 0.6) {
               const finalFreq = median(consistent);
               const result = classifyFrequency(finalFreq);
+              const visual = formatVisualTuningResult(result);
+              updateTuneVisual(visual.text, visual.mode);
               playFeedbackClip(result.clipKey);
               prevRms = rms;
               rafId = requestAnimationFrame(analyzeFrame);
@@ -898,7 +919,7 @@
       btnTune.disabled = false;
       btnTune.textContent = "중지하기";
       btnTune.classList.add("is-tuning");
-      tuneVisual.textContent = "튜닝 모드 켜짐 · 줄을 울려주세요";
+      updateTuneVisual("줄을 울려주세요", "waiting");
       tuneVisual.hidden = false;
 
       requestWakeLock();
@@ -989,7 +1010,7 @@
     btnTune.textContent = "튜닝 시작";
     btnTune.classList.remove("is-tuning");
     tuneVisual.hidden = true;
-    tuneVisual.textContent = "";
+    updateTuneVisual("", "waiting");
 
     if (!isPlayingReference) {
       releaseWakeLock();
@@ -1041,24 +1062,44 @@
   }
 
   function setInfoPanelOpen(open) {
-    if (!btnInfo || !infoPanel) return;
-    infoPanel.hidden = !open;
-    btnInfo.setAttribute("aria-expanded", String(open));
+    if (!mainControls || !infoPanel) return;
+    if (open) {
+      if (isTuning) stopTuning(true);
+      if (isPlayingReference) stopReferenceSequence(true);
+      mainControls.hidden = true;
+      infoPanel.hidden = false;
+      window.scrollTo({ top: 0 });
+      if (infoTitle) infoTitle.focus();
+    } else {
+      infoPanel.hidden = true;
+      if (copyStatus) {
+        copyStatus.hidden = true;
+        copyStatus.textContent = "";
+        copyStatus.classList.remove("is-error");
+      }
+      mainControls.hidden = false;
+      window.scrollTo({ top: 0 });
+      if (btnInfo) btnInfo.focus();
+    }
   }
 
   if (btnInfo && infoPanel) {
     btnInfo.addEventListener("click", () => {
-      const nextOpen = infoPanel.hidden;
-      setInfoPanelOpen(nextOpen);
+      setInfoPanelOpen(true);
     });
   }
 
   if (btnCloseInfo) {
     btnCloseInfo.addEventListener("click", () => {
       setInfoPanelOpen(false);
-      if (btnInfo) btnInfo.focus();
     });
   }
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && infoPanel && !infoPanel.hidden) {
+      setInfoPanelOpen(false);
+    }
+  });
 
   if (btnCopyEmail) {
     btnCopyEmail.addEventListener("click", async () => {
@@ -1067,13 +1108,19 @@
       if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
       if (copied) {
         btnCopyEmail.textContent = "이메일 주소 복사 완료";
-        setStatus("이메일 주소가 클립보드에 복사되었습니다.");
+        if (copyStatus) {
+          copyStatus.textContent = "이메일 주소가 클립보드에 복사되었습니다.";
+          copyStatus.classList.remove("is-error");
+          copyStatus.hidden = false;
+        }
         copyFeedbackTimer = setTimeout(() => {
           btnCopyEmail.textContent = "이메일 주소 복사하기";
           copyFeedbackTimer = null;
         }, 2200);
-      } else {
-        setStatus("클립보드 복사에 실패했습니다. 브라우저 권한을 확인해 주세요.", true);
+      } else if (copyStatus) {
+        copyStatus.textContent = "클립보드 복사에 실패했습니다. 브라우저 권한을 확인해 주세요.";
+        copyStatus.classList.add("is-error");
+        copyStatus.hidden = false;
       }
     });
   }
