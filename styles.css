@@ -85,6 +85,15 @@ body {
   display: block;
 }
 
+.app-version {
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  color: var(--text-muted);
+  align-self: flex-end;
+  margin-bottom: 0.22em;
+}
+
 .app-subtitle {
   margin: 6px 0 0;
   font-size: 0.95rem;
@@ -200,6 +209,117 @@ body {
 .action-btn:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.action-btn--subtle {
+  min-height: 52px;
+  font-size: 0.98rem;
+  background-color: transparent;
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.action-btn--subtle:hover {
+  background-color: var(--surface-hover);
+  border-color: #46516d;
+}
+
+.action-btn--subtle[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+  background-color: rgba(245, 158, 11, 0.08);
+}
+
+.info-panel {
+  padding: 18px 16px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 0.92rem;
+  line-height: 1.65;
+  color: var(--text);
+  word-break: keep-all;
+}
+
+.info-paragraph,
+.info-contact {
+  margin: 0;
+  color: var(--text);
+}
+
+.info-heading {
+  margin: 2px 0 -4px;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--accent-strong);
+}
+
+.info-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  color: var(--text-muted);
+}
+
+.info-list li {
+  padding-left: 2px;
+}
+
+.info-contact {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.info-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.info-action-btn {
+  flex: 1;
+  min-height: 48px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.94rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 0.16s ease, border-color 0.16s ease, transform 0.1s ease;
+}
+
+.info-action-btn:hover {
+  background-color: var(--surface-hover);
+}
+
+.info-action-btn:active {
+  transform: scale(0.985);
+}
+
+.info-action-btn:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.info-action-btn--primary {
+  flex: 2;
+  border-color: var(--accent);
+  background-color: rgba(245, 158, 11, 0.15);
+  color: var(--accent-strong);
+}
+
+.info-action-btn--primary:hover {
+  background-color: rgba(245, 158, 11, 0.24);
 }
 
 .action-btn--secondary {

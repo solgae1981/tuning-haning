@@ -60,6 +60,10 @@
   ];
 
   // DOM elements
+  const btnInfo = document.getElementById("btn-info");
+  const infoPanel = document.getElementById("info-panel");
+  const btnCopyEmail = document.getElementById("btn-copy-email");
+  const btnCloseInfo = document.getElementById("btn-close-info");
   const radioInputs = Array.from(document.querySelectorAll('input[name="instrument"]'));
   const instrumentCards = Array.from(document.querySelectorAll("[data-instrument-card]"));
   const btnReference = document.getElementById("btn-reference");
@@ -994,6 +998,84 @@
     if (!silentStatus) {
       setStatus("튜닝 모드를 중지했습니다.");
     }
+  }
+
+  // ---- Info panel toggle & anti-scraping email clipboard copy ----
+  let copyFeedbackTimer = null;
+
+  function buildContactAddress() {
+    const u = [112, 108, 117, 115, 107, 121, 109];
+    const h = [110, 97, 118, 101, 114];
+    const t = [99, 111, 109];
+    const decode = (arr) => String.fromCharCode(...arr);
+    return decode(u) + String.fromCharCode(64) + decode(h) + String.fromCharCode(46) + decode(t);
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {
+        // Fallback below for restricted contexts
+      }
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+    return ok;
+  }
+
+  function setInfoPanelOpen(open) {
+    if (!btnInfo || !infoPanel) return;
+    infoPanel.hidden = !open;
+    btnInfo.setAttribute("aria-expanded", String(open));
+  }
+
+  if (btnInfo && infoPanel) {
+    btnInfo.addEventListener("click", () => {
+      const nextOpen = infoPanel.hidden;
+      setInfoPanelOpen(nextOpen);
+    });
+  }
+
+  if (btnCloseInfo) {
+    btnCloseInfo.addEventListener("click", () => {
+      setInfoPanelOpen(false);
+      if (btnInfo) btnInfo.focus();
+    });
+  }
+
+  if (btnCopyEmail) {
+    btnCopyEmail.addEventListener("click", async () => {
+      const addr = buildContactAddress();
+      const copied = await copyTextToClipboard(addr);
+      if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
+      if (copied) {
+        btnCopyEmail.textContent = "이메일 주소 복사 완료";
+        setStatus("이메일 주소가 클립보드에 복사되었습니다.");
+        copyFeedbackTimer = setTimeout(() => {
+          btnCopyEmail.textContent = "이메일 주소 복사하기";
+          copyFeedbackTimer = null;
+        }, 2200);
+      } else {
+        setStatus("클립보드 복사에 실패했습니다. 브라우저 권한을 확인해 주세요.", true);
+      }
+    });
   }
 
   // ---- Instrument selection UI & click delegation ----
