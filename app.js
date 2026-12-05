@@ -1,0 +1,1009 @@
+(() => {
+  "use strict";
+
+  // Standard 6-string guitar open frequencies (A4 = 440Hz), ordered 6th -> 1st
+  const STRINGS = [
+    { num: 6, note: "E2", freq: 82.4069 },
+    { num: 5, note: "A2", freq: 110.0 },
+    { num: 4, note: "D3", freq: 146.8324 },
+    { num: 3, note: "G3", freq: 195.9977 },
+    { num: 2, note: "B3", freq: 246.9417 },
+    { num: 1, note: "E4", freq: 329.6276 },
+  ];
+
+  // Musical midpoints (geometric mean) between string n and string n-1
+  const MIDPOINTS = STRINGS.slice(0, -1).map((s, i) =>
+    Math.sqrt(s.freq * STRINGS[i + 1].freq)
+  );
+
+  const IN_TUNE_CENTS = 6.0;
+  const MIN_DETECT_HZ = 48;
+  const MAX_DETECT_HZ = 520;
+  const YIN_THRESHOLD = 0.16;
+
+  // Initial short-window analysis timings (ms)
+  const ATTACK_SKIP_MS = 65;
+  const COLLECT_WINDOW_MS = 240;
+  const FEEDBACK_COOLDOWN_MS = 380;
+  const QUIET_REARM_MS = 80;
+
+  // Open-string sequence timings
+  const REF_REPEATS_PER_STRING = 4;
+  const REF_NOTE_DURATION_SEC = 2.6;
+  const REF_PAUSE_AFTER_STOP_MS = 3000;
+
+  const INSTRUMENT_PROFILES = {
+    acoustic: {
+      label: "통기타",
+      onsetRms: 0.017,
+      quietRms: 0.0075,
+    },
+    electric: {
+      label: "일렉기타",
+      onsetRms: 0.0095,
+      quietRms: 0.0042,
+    },
+  };
+
+  const AUDIO_CLIP_KEYS = [
+    "s6_low", "s6_high",
+    "s5_low", "s5_high",
+    "s4_low", "s4_high",
+    "s3_low", "s3_high",
+    "s2_low", "s2_high",
+    "s1_low", "s1_high",
+    "in_tune",
+  ];
+
+  // DOM elements
+  const radioInputs = Array.from(document.querySelectorAll('input[name="instrument"]'));
+  const instrumentCards = Array.from(document.querySelectorAll("[data-instrument-card]"));
+  const btnReference = document.getElementById("btn-reference");
+  const btnTune = document.getElementById("btn-tune");
+  const referenceVisual = document.getElementById("reference-visual");
+  const tuneVisual = document.getElementById("tune-visual");
+  const statusMessage = document.getElementById("status-message");
+
+  // Application state
+  let selectedInstrument = "acoustic";
+  let audioCtx = null;
+  let outputLimiter = null;
+  const rawClipCache = new Map();
+  const decodedClipCache = new Map();
+  let preloadPromise = null;
+
+  // Open-string playback state
+  let isPlayingReference = false;
+  let refTimers = [];
+  let activeRefSource = null;
+  let activeRefGain = null;
+
+  // Tuning mode state
+  let isTuning = false;
+  let mediaStream = null;
+  let micSource = null;
+  let highpassFilter = null;
+  let lowpassFilter = null;
+  let analyser = null;
+  let timeDomainBuf = null;
+  let rafId = null;
+  let cooldownTimerId = null;
+  let activeFeedbackSource = null;
+
+  // Pluck state machine
+  let detectorState = "IDLE";
+  let stateEnteredAt = 0;
+  let collectedPitches = [];
+  let noiseFloor = 0.004;
+  let prevRms = 0;
+  let minRmsSinceDecay = 1;
+  let quietSince = 0;
+
+  // Screen Wake Lock
+  let wakeLockSentinel = null;
+
+  // Lightweight client-side error logger (mirrors error.log behavior for static web app)
+  const ERROR_LOG_KEY = "tuninghaning_error_log";
+  function logError(context, err) {
+    try {
+      const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      const entry = `[${new Date().toISOString()}] [${context}] ${message}`;
+      console.error(entry);
+      const prev = JSON.parse(localStorage.getItem(ERROR_LOG_KEY) || "[]");
+      prev.push(entry);
+      if (prev.length > 50) prev.splice(0, prev.length - 50);
+      localStorage.setItem(ERROR_LOG_KEY, JSON.stringify(prev));
+    } catch (_) {
+      // Ignore storage quota or private mode errors
+    }
+  }
+
+  window.addEventListener("error", (event) => {
+    logError("window.error", event.error || event.message);
+  });
+
+  window.addEventListener("unhandledrejection", (event) => {
+    logError("unhandledrejection", event.reason);
+  });
+
+  function setStatus(text, isError = false) {
+    statusMessage.textContent = text;
+    statusMessage.classList.toggle("is-error", isError);
+  }
+
+  function ensureAudioContext() {
+    if (!audioCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new Ctx();
+      outputLimiter = audioCtx.createDynamicsCompressor();
+      outputLimiter.threshold.value = -3;
+      outputLimiter.knee.value = 6;
+      outputLimiter.ratio.value = 12;
+      outputLimiter.attack.value = 0.003;
+      outputLimiter.release.value = 0.12;
+      outputLimiter.connect(audioCtx.destination);
+    }
+    if (audioCtx.state === "suspended") {
+      audioCtx.resume().catch((err) => logError("audioCtx.resume", err));
+    }
+    return audioCtx;
+  }
+
+  // Unlock iOS Safari audio output inside a user gesture
+  function unlockAudioOutput(ctx) {
+    try {
+      const silentBuf = ctx.createBuffer(1, 1, ctx.sampleRate);
+      const src = ctx.createBufferSource();
+      src.buffer = silentBuf;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch (_) {
+      // Safe to ignore
+    }
+  }
+
+  // Background prefetch raw MP3 bytes so decoding is instant when user starts tuning
+  function prefetchClipBytes() {
+    if (preloadPromise) return preloadPromise;
+    preloadPromise = Promise.all(
+      AUDIO_CLIP_KEYS.map(async (key) => {
+        if (rawClipCache.has(key)) return;
+        const resp = await fetch(`./audio/${key}.mp3`);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${key}.mp3`);
+        const arrayBuf = await resp.arrayBuffer();
+        rawClipCache.set(key, arrayBuf);
+      })
+    ).catch((err) => {
+      logError("prefetchClipBytes", err);
+      preloadPromise = null;
+      throw err;
+    });
+    return preloadPromise;
+  }
+
+  async function ensureClipsDecoded() {
+    const ctx = ensureAudioContext();
+    await prefetchClipBytes();
+    await Promise.all(
+      AUDIO_CLIP_KEYS.map(async (key) => {
+        if (decodedClipCache.has(key)) return;
+        const raw = rawClipCache.get(key);
+        if (!raw) return;
+        // slice(0) prevents detached ArrayBuffer issues across retries
+        const audioBuf = await ctx.decodeAudioData(raw.slice(0));
+        decodedClipCache.set(key, audioBuf);
+      })
+    );
+  }
+
+  async function requestWakeLock() {
+    if (!("wakeLock" in navigator)) return;
+    try {
+      if (!wakeLockSentinel) {
+        wakeLockSentinel = await navigator.wakeLock.request("screen");
+        wakeLockSentinel.addEventListener("release", () => {
+          wakeLockSentinel = null;
+        });
+      }
+    } catch (_) {
+      // Wake Lock can fail when low battery or unsupported; non-fatal
+    }
+  }
+
+  async function releaseWakeLock() {
+    if (!wakeLockSentinel) return;
+    try {
+      await wakeLockSentinel.release();
+    } catch (_) {
+      // Ignore
+    } finally {
+      wakeLockSentinel = null;
+    }
+  }
+
+  // ---- Karplus-Strong Plucked Guitar String Synthesis (Acoustic & Electric) ----
+  function createPluckedStringBuffer(ctx, freq, durationSec, instrument) {
+    const sr = ctx.sampleRate;
+    const totalSamples = Math.floor(sr * durationSec);
+    const buf = ctx.createBuffer(1, totalSamples, sr);
+    const out = buf.getChannelData(0);
+
+    // Blend factor controls brightness of each feedback pass (phase delay = blend samples)
+    const blend = instrument === "acoustic" ? 0.48 : 0.32;
+
+    // Exact fractional delay length for sub-cent pitch accuracy
+    const exactPeriod = sr / freq;
+    const delaySamples = Math.max(2, exactPeriod - blend);
+    const delayInt = Math.floor(delaySamples);
+    const frac = delaySamples - delayInt;
+    const ringLen = delayInt + 4;
+    const ring = new Float32Array(ringLen);
+
+    // Initial pluck noise excitation shaped by instrument character
+    let prevNoise = 0;
+    const smoothCoeff = instrument === "acoustic" ? 0.55 : 0.35;
+    for (let i = 0; i < ringLen; i++) {
+      const white = Math.random() * 2 - 1;
+      prevNoise = prevNoise * smoothCoeff + white * (1 - smoothCoeff);
+      ring[i] = prevNoise;
+    }
+
+    // Remove DC offset from excitation
+    let mean = 0;
+    for (let i = 0; i < ringLen; i++) mean += ring[i];
+    mean /= ringLen;
+    for (let i = 0; i < ringLen; i++) ring[i] -= mean;
+
+    // Electric pickup comb flavor (softens certain harmonics like a neck/middle pickup)
+    if (instrument === "electric") {
+      const pickupOffset = Math.max(1, Math.round(delayInt * 0.22));
+      const copy = new Float32Array(ring);
+      for (let i = 0; i < ringLen; i++) {
+        ring[i] = 0.72 * copy[i] - 0.28 * copy[(i + pickupOffset) % ringLen];
+      }
+    }
+
+    // Damping factor tuned by string pitch so low & high strings both ring naturally
+    const baseDecay = instrument === "acoustic" ? 0.9968 : 0.9982;
+    const pitchComp = Math.pow(freq / 110, 0.22);
+    const decay = Math.min(0.9992, Math.pow(baseDecay, 1 / pitchComp));
+
+    let writeIdx = 0;
+    let prevOut = 0;
+    let lpState = 0;
+
+    // Smooth fade-out on final 250ms so each note clearly stops before the 3-second pause
+    const fadeSamples = Math.floor(sr * 0.25);
+    const fadeStart = totalSamples - fadeSamples;
+
+    for (let i = 0; i < totalSamples; i++) {
+      const r0 = (writeIdx - delayInt + ringLen) % ringLen;
+      const r1 = (r0 - 1 + ringLen) % ringLen;
+      const r2 = (r1 - 1 + ringLen) % ringLen;
+
+      // Exact fractional delay interpolation at D and D + 1 samples back
+      const delayed = ring[r0] * (1 - frac) + ring[r1] * frac;
+      const delayedPrev = ring[r1] * (1 - frac) + ring[r2] * frac;
+
+      // 2-point Karplus-Strong lowpass filter (total phase delay = delaySamples + blend = exactPeriod)
+      const filtered = decay * ((1 - blend) * delayed + blend * delayedPrev);
+      ring[writeIdx] = filtered;
+      writeIdx = (writeIdx + 1) % ringLen;
+
+      // Subtle body warmth filter for acoustic guitar
+      let sample = delayed;
+      if (instrument === "acoustic") {
+        lpState = lpState * 0.18 + sample * 0.82;
+        sample = lpState;
+      } else {
+        sample = Math.tanh(sample * 1.15);
+      }
+
+      // Gentle 4ms attack anti-click
+      if (i < sr * 0.004) {
+        sample *= i / (sr * 0.004);
+      }
+
+      // Clean fade-out at end of note
+      if (i >= fadeStart) {
+        const t = (totalSamples - i) / fadeSamples;
+        sample *= t * t;
+      }
+
+      // Subtle DC blocker
+      const hp = sample - prevOut * 0.02;
+      prevOut = sample;
+      out[i] = hp;
+    }
+
+    // Normalize peak to comfortable level
+    let peak = 0;
+    for (let i = 0; i < totalSamples; i++) {
+      const a = Math.abs(out[i]);
+      if (a > peak) peak = a;
+    }
+    if (peak > 0.0001) {
+      const scale = 0.85 / peak;
+      for (let i = 0; i < totalSamples; i++) out[i] *= scale;
+    }
+
+    return buf;
+  }
+
+  function playSingleOpenString(stringInfo) {
+    const ctx = ensureAudioContext();
+    const buffer = createPluckedStringBuffer(
+      ctx,
+      stringInfo.freq,
+      REF_NOTE_DURATION_SEC,
+      selectedInstrument
+    );
+
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+
+    const gain = ctx.createGain();
+    gain.gain.value = 0.95;
+
+    // Gentle acoustic body resonance EQ
+    if (selectedInstrument === "acoustic") {
+      const bodyEq = ctx.createBiquadFilter();
+      bodyEq.type = "peaking";
+      bodyEq.frequency.value = 185;
+      bodyEq.Q.value = 1.2;
+      bodyEq.gain.value = 3.5;
+
+      src.connect(bodyEq);
+      bodyEq.connect(gain);
+    } else {
+      const toneFilter = ctx.createBiquadFilter();
+      toneFilter.type = "lowpass";
+      toneFilter.frequency.value = 3400;
+
+      src.connect(toneFilter);
+      toneFilter.connect(gain);
+    }
+
+    gain.connect(outputLimiter);
+
+    activeRefSource = src;
+    activeRefGain = gain;
+
+    src.onended = () => {
+      if (activeRefSource === src) {
+        activeRefSource = null;
+        activeRefGain = null;
+      }
+    };
+
+    src.start();
+  }
+
+  function stopReferenceSequence(silentStatus = false) {
+    if (!isPlayingReference) return;
+    isPlayingReference = false;
+
+    for (const id of refTimers) clearTimeout(id);
+    refTimers = [];
+
+    if (activeRefSource && activeRefGain && audioCtx) {
+      try {
+        const now = audioCtx.currentTime;
+        activeRefGain.gain.cancelScheduledValues(now);
+        activeRefGain.gain.setValueAtTime(activeRefGain.gain.value, now);
+        activeRefGain.gain.linearRampToValueAtTime(0.0001, now + 0.025);
+        activeRefSource.stop(now + 0.03);
+      } catch (_) {
+        // Ignore if already stopped
+      }
+      activeRefSource = null;
+      activeRefGain = null;
+    }
+
+    btnReference.textContent = "개방현 소리 듣기";
+    btnReference.classList.remove("is-active");
+    referenceVisual.hidden = true;
+    referenceVisual.textContent = "";
+
+    if (!isTuning) {
+      releaseWakeLock();
+    }
+
+    if (!silentStatus) {
+      setStatus("개방현 소리 재생을 중지했습니다.");
+    }
+  }
+
+  function startReferenceSequence() {
+    if (isTuning) {
+      stopTuning(true);
+    }
+
+    const ctx = ensureAudioContext();
+    unlockAudioOutput(ctx);
+    requestWakeLock();
+
+    isPlayingReference = true;
+    btnReference.textContent = "개방현 듣기 중지";
+    btnReference.classList.add("is-active");
+    referenceVisual.hidden = false;
+
+    const instLabel = INSTRUMENT_PROFILES[selectedInstrument].label;
+    setStatus(`${instLabel} 6번줄부터 1번줄까지 각 4회씩 개방현 소리를 재생합니다.`);
+
+    // Build sequential schedule: 6th..1st string, 4 plucks each
+    // Each note rings for REF_NOTE_DURATION_SEC, stops, then waits 3 seconds before next note.
+    const steps = [];
+    for (const s of STRINGS) {
+      for (let rep = 1; rep <= REF_REPEATS_PER_STRING; rep++) {
+        steps.push({ stringInfo: s, rep });
+      }
+    }
+
+    const stepIntervalMs = Math.round(REF_NOTE_DURATION_SEC * 1000) + REF_PAUSE_AFTER_STOP_MS;
+
+    function runStep(index) {
+      if (!isPlayingReference) return;
+
+      if (index >= steps.length) {
+        isPlayingReference = false;
+        refTimers = [];
+        btnReference.textContent = "개방현 소리 듣기";
+        btnReference.classList.remove("is-active");
+        referenceVisual.hidden = true;
+        referenceVisual.textContent = "";
+        if (!isTuning) releaseWakeLock();
+        setStatus("6번줄부터 1번줄까지 개방현 소리 재생을 마쳤습니다.");
+        return;
+      }
+
+      const { stringInfo, rep } = steps[index];
+      referenceVisual.textContent = `${stringInfo.num}번줄 (${stringInfo.note}) · ${rep} / ${REF_REPEATS_PER_STRING}회`;
+      playSingleOpenString(stringInfo);
+
+      const isLast = index === steps.length - 1;
+      const delayMs = isLast
+        ? Math.round(REF_NOTE_DURATION_SEC * 1000) + 120
+        : stepIntervalMs;
+
+      const timerId = setTimeout(() => runStep(index + 1), delayMs);
+      refTimers.push(timerId);
+    }
+
+    // Small initial delay so VoiceOver status announcement doesn't overlap the very first pluck
+    const firstTimer = setTimeout(() => runStep(0), 250);
+    refTimers.push(firstTimer);
+  }
+
+  // ---- YIN Pitch Detection Algorithm ----
+  function computeRms(buf) {
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const v = buf[i];
+      sum += v * v;
+    }
+    return Math.sqrt(sum / buf.length);
+  }
+
+  function detectPitchYIN(buf, sampleRate) {
+    const halfLen = Math.floor(buf.length / 2);
+    const minTau = Math.max(2, Math.floor(sampleRate / MAX_DETECT_HZ));
+    const maxTau = Math.min(halfLen - 2, Math.ceil(sampleRate / MIN_DETECT_HZ));
+    if (maxTau <= minTau) return null;
+
+    const diff = new Float32Array(maxTau + 1);
+    const cmndf = new Float32Array(maxTau + 1);
+
+    // Step 1 & 2: Squared difference function & cumulative mean normalized difference
+    let runningSum = 0;
+    cmndf[0] = 1;
+    for (let tau = 1; tau <= maxTau; tau++) {
+      let sum = 0;
+      for (let i = 0; i < halfLen; i++) {
+        const delta = buf[i] - buf[i + tau];
+        sum += delta * delta;
+      }
+      diff[tau] = sum;
+      runningSum += sum;
+      cmndf[tau] = runningSum > 0 ? (sum * tau) / runningSum : 1;
+    }
+
+    // Step 3: Find first local minimum below YIN_THRESHOLD
+    let tauEstimate = -1;
+    for (let tau = minTau; tau <= maxTau; tau++) {
+      if (cmndf[tau] < YIN_THRESHOLD) {
+        while (tau + 1 <= maxTau && cmndf[tau + 1] < cmndf[tau]) {
+          tau++;
+        }
+        tauEstimate = tau;
+        break;
+      }
+    }
+
+    if (tauEstimate === -1) return null;
+
+    // Step 4: Subharmonic check to prevent smartphone mic octave-up errors on low strings (e.g. 6th E2 -> 164Hz).
+    // Only consider 2*tau when the first minimum is noticeably imperfect (cmndf >= 0.04)
+    // and 2*tau is substantially deeper, avoiding false octave-down jumps on clean fundamentals.
+    const doubleTau = tauEstimate * 2;
+    if (cmndf[tauEstimate] >= 0.04 && doubleTau + 3 <= maxTau) {
+      const searchStart = Math.max(minTau, doubleTau - Math.round(tauEstimate * 0.08));
+      const searchEnd = Math.min(maxTau - 1, doubleTau + Math.round(tauEstimate * 0.08));
+      let bestSubTau = -1;
+      let bestSubVal = Infinity;
+      for (let t = searchStart; t <= searchEnd; t++) {
+        if (cmndf[t] < bestSubVal) {
+          bestSubVal = cmndf[t];
+          bestSubTau = t;
+        }
+      }
+      if (
+        bestSubTau !== -1 &&
+        bestSubVal < cmndf[tauEstimate] - 0.03 &&
+        bestSubVal < cmndf[tauEstimate] * 0.55
+      ) {
+        tauEstimate = bestSubTau;
+      }
+    }
+
+    // Step 5: Parabolic interpolation for sub-sample precision
+    let betterTau = tauEstimate;
+    if (tauEstimate > 1 && tauEstimate < maxTau) {
+      const s0 = cmndf[tauEstimate - 1];
+      const s1 = cmndf[tauEstimate];
+      const s2 = cmndf[tauEstimate + 1];
+      const denom = 2 * (2 * s1 - s2 - s0);
+      if (Math.abs(denom) > 1e-9) {
+        betterTau = tauEstimate + (s2 - s0) / denom;
+      }
+    }
+
+    const freq = sampleRate / betterTau;
+    if (!Number.isFinite(freq) || freq < MIN_DETECT_HZ || freq > MAX_DETECT_HZ) {
+      return null;
+    }
+
+    return {
+      freq,
+      clarity: 1 - cmndf[tauEstimate],
+    };
+  }
+
+  function median(values) {
+    const sorted = values.slice().sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 1
+      ? sorted[mid]
+      : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+
+  function classifyFrequency(freq) {
+    // Midpoint rule: if freq === midpoint(n, n-1), <= assigns to string n ("n번줄보다 높음")
+    let targetIdx = STRINGS.length - 1;
+    for (let i = 0; i < MIDPOINTS.length; i++) {
+      if (freq <= MIDPOINTS[i]) {
+        targetIdx = i;
+        break;
+      }
+    }
+
+    const target = STRINGS[targetIdx];
+    const cents = 1200 * Math.log2(freq / target.freq);
+
+    if (Math.abs(cents) <= IN_TUNE_CENTS) {
+      return { stringNum: target.num, status: "in_tune", clipKey: "in_tune", cents };
+    }
+    if (cents < 0) {
+      return { stringNum: target.num, status: "low", clipKey: `s${target.num}_low`, cents };
+    }
+    return { stringNum: target.num, status: "high", clipKey: `s${target.num}_high`, cents };
+  }
+
+  // ---- Audio Feedback Playback (with automatic mic gating) ----
+  function playFeedbackClip(clipKey) {
+    if (!isTuning || !audioCtx) return;
+
+    const buffer = decodedClipCache.get(clipKey);
+    if (!buffer) {
+      logError("playFeedbackClip", `Missing decoded buffer for ${clipKey}`);
+      detectorState = "WAIT_DECAY";
+      minRmsSinceDecay = 1;
+      quietSince = 0;
+      return;
+    }
+
+    detectorState = "PLAYING_FEEDBACK";
+    stateEnteredAt = performance.now();
+
+    if (activeFeedbackSource) {
+      try {
+        activeFeedbackSource.stop();
+      } catch (_) {
+        // Ignore
+      }
+      activeFeedbackSource = null;
+    }
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+
+    const gain = audioCtx.createGain();
+    // Slight boost helps keep voice clear when iOS adjusts speaker volume during mic capture
+    gain.gain.value = 1.25;
+
+    src.connect(gain);
+    gain.connect(outputLimiter);
+    activeFeedbackSource = src;
+
+    const finishPlayback = () => {
+      if (activeFeedbackSource === src) {
+        activeFeedbackSource = null;
+      }
+      if (!isTuning) return;
+
+      // Keep mic gated briefly after audio finishes to avoid room echo self-triggering
+      detectorState = "COOLDOWN";
+      if (cooldownTimerId) clearTimeout(cooldownTimerId);
+      cooldownTimerId = setTimeout(() => {
+        cooldownTimerId = null;
+        if (!isTuning) return;
+        detectorState = "WAIT_DECAY";
+        minRmsSinceDecay = 1;
+        quietSince = 0;
+      }, FEEDBACK_COOLDOWN_MS);
+    };
+
+    src.onended = finishPlayback;
+    src.start();
+  }
+
+  // ---- Real-time Pluck Analysis Loop ----
+  function analyzeFrame() {
+    if (!isTuning || !analyser || !timeDomainBuf || !audioCtx) return;
+
+    analyser.getFloatTimeDomainData(timeDomainBuf);
+    const rms = computeRms(timeDomainBuf);
+    const now = performance.now();
+    const profile = INSTRUMENT_PROFILES[selectedInstrument];
+    const triggerThreshold = Math.max(profile.onsetRms, noiseFloor * 2.8);
+    const quietThreshold = Math.max(profile.quietRms, noiseFloor * 1.6);
+
+    switch (detectorState) {
+      case "IDLE": {
+        if (rms < triggerThreshold * 0.75) {
+          noiseFloor = noiseFloor * 0.96 + rms * 0.04;
+        }
+        if (rms >= triggerThreshold) {
+          detectorState = "ATTACK_SKIP";
+          stateEnteredAt = now;
+        }
+        break;
+      }
+
+      case "ATTACK_SKIP": {
+        if (rms < quietThreshold * 0.75) {
+          // Very short tap/click, not a ringing guitar string
+          detectorState = "IDLE";
+          break;
+        }
+        if (now - stateEnteredAt >= ATTACK_SKIP_MS) {
+          detectorState = "COLLECTING";
+          stateEnteredAt = now;
+          collectedPitches = [];
+        }
+        break;
+      }
+
+      case "COLLECTING": {
+        if (rms >= quietThreshold * 0.75) {
+          const detected = detectPitchYIN(timeDomainBuf, audioCtx.sampleRate);
+          if (detected && detected.clarity >= 0.82) {
+            collectedPitches.push(detected.freq);
+          }
+        }
+
+        if (now - stateEnteredAt >= COLLECT_WINDOW_MS) {
+          if (collectedPitches.length >= 5) {
+            const rawMedian = median(collectedPitches);
+            // Guitar strings hold a steady pitch; tighten spread to reject speech/VoiceOver
+            const consistent = collectedPitches.filter(
+              (f) => Math.abs(f - rawMedian) / rawMedian <= 0.035
+            );
+
+            if (consistent.length >= 5 && consistent.length / collectedPitches.length >= 0.6) {
+              const finalFreq = median(consistent);
+              const result = classifyFrequency(finalFreq);
+              playFeedbackClip(result.clipKey);
+              prevRms = rms;
+              rafId = requestAnimationFrame(analyzeFrame);
+              return;
+            }
+          }
+
+          // Noise or non-pitched sound; re-arm quietly without playing feedback
+          detectorState = "WAIT_DECAY";
+          minRmsSinceDecay = rms;
+          quietSince = 0;
+        }
+        break;
+      }
+
+      case "PLAYING_FEEDBACK":
+      case "COOLDOWN": {
+        // Microphone detection paused while voice/chime plays and room echo decays
+        break;
+      }
+
+      case "WAIT_DECAY": {
+        if (rms < minRmsSinceDecay) {
+          minRmsSinceDecay = rms;
+        }
+
+        if (rms < quietThreshold) {
+          noiseFloor = noiseFloor * 0.96 + rms * 0.04;
+          if (quietSince === 0) {
+            quietSince = now;
+          } else if (now - quietSince >= QUIET_REARM_MS) {
+            detectorState = "IDLE";
+            quietSince = 0;
+          }
+        } else {
+          quietSince = 0;
+          // Allow re-plucking a still-ringing string if a sharp new attack is detected
+          const freshPluckThreshold = Math.max(triggerThreshold, minRmsSinceDecay * 2.2);
+          if (rms >= freshPluckThreshold && rms > prevRms * 1.45) {
+            detectorState = "ATTACK_SKIP";
+            stateEnteredAt = now;
+          }
+        }
+        break;
+      }
+    }
+
+    prevRms = rms;
+    rafId = requestAnimationFrame(analyzeFrame);
+  }
+
+  async function startTuning() {
+    if (isTuning) return;
+
+    if (isPlayingReference) {
+      stopReferenceSequence(true);
+    }
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus(
+        "이 브라우저에서는 마이크를 사용할 수 없습니다. HTTPS 주소의 최신 브라우저에서 열어주세요.",
+        true
+      );
+      return;
+    }
+
+    // Resume/unlock AudioContext synchronously inside click event for iOS Safari
+    const ctx = ensureAudioContext();
+    unlockAudioOutput(ctx);
+
+    btnTune.disabled = true;
+    setStatus("마이크 권한을 확인하고 음성 안내를 준비하는 중입니다.");
+
+    try {
+      const [, stream] = await Promise.all([
+        ensureClipsDecoded(),
+        navigator.mediaDevices
+          .getUserMedia({
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          })
+          .catch(() => navigator.mediaDevices.getUserMedia({ audio: true })),
+      ]);
+
+      mediaStream = stream;
+
+      if (ctx.state === "suspended") {
+        await ctx.resume();
+      }
+
+      micSource = ctx.createMediaStreamSource(stream);
+
+      highpassFilter = ctx.createBiquadFilter();
+      highpassFilter.type = "highpass";
+      highpassFilter.frequency.value = 45;
+
+      lowpassFilter = ctx.createBiquadFilter();
+      lowpassFilter.type = "lowpass";
+      lowpassFilter.frequency.value = 1200;
+
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 4096;
+      analyser.smoothingTimeConstant = 0;
+      timeDomainBuf = new Float32Array(analyser.fftSize);
+
+      // Connect mic -> filters -> analyser ONLY (never to destination to prevent howling)
+      micSource.connect(highpassFilter);
+      highpassFilter.connect(lowpassFilter);
+      lowpassFilter.connect(analyser);
+
+      isTuning = true;
+      detectorState = "IDLE";
+      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.5;
+      prevRms = 0;
+      collectedPitches = [];
+
+      btnTune.disabled = false;
+      btnTune.textContent = "중지하기";
+      btnTune.classList.add("is-tuning");
+      tuneVisual.textContent = "튜닝 모드 켜짐 · 줄을 울려주세요";
+      tuneVisual.hidden = false;
+
+      requestWakeLock();
+      setStatus("튜닝 시작. 원하는 줄을 울려주세요.");
+
+      // Brief startup delay so tapping the screen or VoiceOver readout doesn't trigger the mic
+      detectorState = "COOLDOWN";
+      cooldownTimerId = setTimeout(() => {
+        cooldownTimerId = null;
+        if (!isTuning) return;
+        detectorState = "IDLE";
+      }, 1400);
+
+      rafId = requestAnimationFrame(analyzeFrame);
+    } catch (err) {
+      logError("startTuning", err);
+      btnTune.disabled = false;
+      stopTuning(true);
+
+      if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+        setStatus("마이크 권한이 거부되었습니다. 브라우저 설정에서 마이크 접근을 허용해 주세요.", true);
+      } else if (err && err.name === "NotFoundError") {
+        setStatus("사용할 수 있는 마이크를 찾지 못했습니다.", true);
+      } else {
+        setStatus("튜닝 모드를 시작하지 못했습니다. 잠시 후 다시 시도해 주세요.", true);
+      }
+    }
+  }
+
+  function stopTuning(silentStatus = false) {
+    isTuning = false;
+
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+
+    if (cooldownTimerId !== null) {
+      clearTimeout(cooldownTimerId);
+      cooldownTimerId = null;
+    }
+
+    if (activeFeedbackSource) {
+      try {
+        activeFeedbackSource.stop();
+      } catch (_) {
+        // Ignore
+      }
+      activeFeedbackSource = null;
+    }
+
+    if (micSource) {
+      try {
+        micSource.disconnect();
+      } catch (_) {}
+      micSource = null;
+    }
+    if (highpassFilter) {
+      try {
+        highpassFilter.disconnect();
+      } catch (_) {}
+      highpassFilter = null;
+    }
+    if (lowpassFilter) {
+      try {
+        lowpassFilter.disconnect();
+      } catch (_) {}
+      lowpassFilter = null;
+    }
+    analyser = null;
+    timeDomainBuf = null;
+
+    if (mediaStream) {
+      for (const track of mediaStream.getTracks()) {
+        track.stop();
+      }
+      mediaStream = null;
+    }
+
+    btnTune.disabled = false;
+    btnTune.textContent = "튜닝 시작";
+    btnTune.classList.remove("is-tuning");
+    tuneVisual.hidden = true;
+    tuneVisual.textContent = "";
+
+    if (!isPlayingReference) {
+      releaseWakeLock();
+    }
+
+    if (!silentStatus) {
+      setStatus("튜닝 모드를 중지했습니다.");
+    }
+  }
+
+  // ---- Instrument selection UI & click delegation ----
+  function syncInstrumentSelection(value) {
+    selectedInstrument = value;
+    for (const card of instrumentCards) {
+      card.classList.toggle("is-selected", card.dataset.instrumentCard === value);
+    }
+    if (isTuning) {
+      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.5;
+    }
+  }
+
+  for (const radio of radioInputs) {
+    radio.addEventListener("change", () => {
+      if (radio.checked) {
+        syncInstrumentSelection(radio.value);
+      }
+    });
+  }
+
+  // Click delegation on card container so mouse/touch clicks anywhere on the card focus & check the radio
+  for (const card of instrumentCards) {
+    card.addEventListener("click", (event) => {
+      const radio = card.querySelector('input[type="radio"]');
+      if (!radio) return;
+      if (event.target !== radio) {
+        radio.checked = true;
+        radio.focus();
+        syncInstrumentSelection(radio.value);
+      }
+    });
+  }
+
+  btnReference.addEventListener("click", () => {
+    if (isPlayingReference) {
+      stopReferenceSequence(false);
+    } else {
+      startReferenceSequence();
+    }
+  });
+
+  btnTune.addEventListener("click", () => {
+    if (isTuning) {
+      stopTuning(false);
+    } else {
+      startTuning();
+    }
+  });
+
+  // Re-acquire Wake Lock when returning to foreground while active
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && (isTuning || isPlayingReference)) {
+      requestWakeLock();
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+    }
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (isTuning) stopTuning(true);
+    if (isPlayingReference) stopReferenceSequence(true);
+  });
+
+  // Register Service Worker for fast mobile loading & offline caching
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("./sw.js").catch((err) => {
+        logError("serviceWorker.register", err);
+      });
+    });
+  }
+
+  // Prefetch audio bytes quietly in the background
+  window.addEventListener("load", () => {
+    prefetchClipBytes().catch(() => {});
+  });
+})();

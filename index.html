@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1117">
+  <meta name="description" content="화면을 보지 않고 음성 안내와 신호음으로 통기타·일렉기타를 조율하는 웹앱">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="튜닝하닝">
+  <title>튜닝하닝</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <main class="app">
+    <header class="app-header">
+      <h1 class="app-title">튜닝하닝</h1>
+      <p class="app-subtitle">소리로 맞추는 기타 튜너</p>
+    </header>
+
+    <div class="block" role="presentation">
+      <p class="block-heading">악기 선택</p>
+      <div class="instrument-grid" role="presentation">
+        <div class="instrument-option is-selected" data-instrument-card="acoustic" role="presentation">
+          <input
+            type="radio"
+            id="inst-acoustic"
+            name="instrument"
+            value="acoustic"
+            aria-label="통기타"
+            checked
+          >
+          <span class="option-title" aria-hidden="true">통기타</span>
+          <span class="option-desc" aria-hidden="true">어쿠스틱 기타</span>
+        </div>
+
+        <div class="instrument-option" data-instrument-card="electric" role="presentation">
+          <input
+            type="radio"
+            id="inst-electric"
+            name="instrument"
+            value="electric"
+            aria-label="일렉기타"
+          >
+          <span class="option-title" aria-hidden="true">일렉기타</span>
+          <span class="option-desc" aria-hidden="true">일렉트릭 기타</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="block" role="presentation">
+      <button type="button" id="btn-reference" class="action-btn action-btn--secondary">
+        개방현 소리 듣기
+      </button>
+      <p id="reference-visual" class="visual-indicator" aria-hidden="true" hidden></p>
+    </div>
+
+    <div class="block" role="presentation">
+      <button type="button" id="btn-tune" class="action-btn action-btn--primary">
+        튜닝 시작
+      </button>
+      <p id="tune-visual" class="visual-indicator visual-indicator--tuning" aria-hidden="true" hidden></p>
+    </div>
+
+    <p id="status-message" class="status-message" role="status" aria-live="polite">
+      악기를 선택하고 개방현 소리를 듣거나 튜닝을 시작하세요.
+    </p>
+  </main>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
