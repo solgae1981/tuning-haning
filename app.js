@@ -35,15 +35,19 @@
   const INSTRUMENT_PROFILES = {
     acoustic: {
       label: "통기타",
-      onsetRms: 0.017,
-      quietRms: 0.0075,
+      onsetRms: 0.013,
+      quietRms: 0.006,
     },
     electric: {
       label: "일렉기타",
-      onsetRms: 0.0095,
-      quietRms: 0.0042,
+      onsetRms: 0.0085,
+      quietRms: 0.004,
     },
   };
+
+  const IS_IOS =
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
   const AUDIO_CLIP_KEYS = [
     "s6_low", "s6_high",
@@ -131,10 +135,21 @@
     statusMessage.classList.toggle("is-error", isError);
   }
 
+  function setAudioSessionType(type) {
+    if ("audioSession" in navigator && navigator.audioSession) {
+      try {
+        navigator.audioSession.type = type;
+      } catch (err) {
+        logError("audioSession.type", err);
+      }
+    }
+  }
+
   function ensureAudioContext() {
-    if (!audioCtx) {
+    if (!audioCtx || audioCtx.state === "closed") {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
+      decodedClipCache.clear();
       outputLimiter = audioCtx.createDynamicsCompressor();
       outputLimiter.threshold.value = -3;
       outputLimiter.knee.value = 6;
@@ -142,8 +157,13 @@
       outputLimiter.attack.value = 0.003;
       outputLimiter.release.value = 0.12;
       outputLimiter.connect(audioCtx.destination);
+      audioCtx.addEventListener("statechange", () => {
+        if (isTuning && audioCtx && audioCtx.state !== "running" && audioCtx.state !== "closed") {
+          audioCtx.resume().catch(() => {});
+        }
+      });
     }
-    if (audioCtx.state === "suspended") {
+    if (audioCtx.state !== "running") {
       audioCtx.resume().catch((err) => logError("audioCtx.resume", err));
     }
     return audioCtx;
@@ -419,6 +439,7 @@
       stopTuning(true);
     }
 
+    setAudioSessionType("playback");
     const ctx = ensureAudioContext();
     unlockAudioOutput(ctx);
     requestWakeLock();
@@ -624,12 +645,16 @@
       activeFeedbackSource = null;
     }
 
+    if (audioCtx.state !== "running") {
+      audioCtx.resume().catch(() => {});
+    }
+
     const src = audioCtx.createBufferSource();
     src.buffer = buffer;
 
     const gain = audioCtx.createGain();
-    // Slight boost helps keep voice clear when iOS adjusts speaker volume during mic capture
-    gain.gain.value = 1.25;
+    // Boost output slightly into limiter so voice stays clear during iOS play-and-record
+    gain.gain.value = IS_IOS ? 1.45 : 1.25;
 
     src.connect(gain);
     gain.connect(outputLimiter);
@@ -779,32 +804,50 @@
       return;
     }
 
-    // Resume/unlock AudioContext synchronously inside click event for iOS Safari
-    const ctx = ensureAudioContext();
+    // Configure iOS audio session and unlock AudioContext synchronously inside click event
+    setAudioSessionType("play-and-record");
+    let ctx = ensureAudioContext();
     unlockAudioOutput(ctx);
 
     btnTune.disabled = true;
     setStatus("마이크 권한을 확인하고 음성 안내를 준비하는 중입니다.");
 
     try {
-      const [, stream] = await Promise.all([
-        ensureClipsDecoded(),
-        navigator.mediaDevices
-          .getUserMedia({
+      // On iOS Safari, forcing echoCancellation:false disables VoiceProcessingIO and can
+      // silence VoiceOver and speaker output globally. Use standard { audio: true } on iOS.
+      const micConstraints = IS_IOS
+        ? { audio: true }
+        : {
             audio: {
               echoCancellation: false,
               noiseSuppression: false,
               autoGainControl: false,
             },
-          })
-          .catch(() => navigator.mediaDevices.getUserMedia({ audio: true })),
-      ]);
+          };
+
+      const stream = await navigator.mediaDevices
+        .getUserMedia(micConstraints)
+        .catch(() => navigator.mediaDevices.getUserMedia({ audio: true }));
 
       mediaStream = stream;
 
-      if (ctx.state === "suspended") {
-        await ctx.resume();
+      // Re-assert play-and-record after permission grant so iOS keeps loudspeaker + VoiceOver active
+      setAudioSessionType("play-and-record");
+
+      // Handle both 'suspended' and iOS-specific 'interrupted' state after permission dialog
+      if (ctx.state !== "running") {
+        await ctx.resume().catch(() => {});
       }
+      if (ctx.state !== "running") {
+        try {
+          await ctx.close();
+        } catch (_) {}
+        audioCtx = null;
+        ctx = ensureAudioContext();
+        await ctx.resume().catch(() => {});
+      }
+
+      await ensureClipsDecoded();
 
       micSource = ctx.createMediaStreamSource(stream);
 
@@ -914,6 +957,10 @@
       }
       mediaStream = null;
     }
+
+    // Release iOS play-and-record lock cleanly back to normal playback/auto routing
+    setAudioSessionType("playback");
+    setAudioSessionType("auto");
 
     btnTune.disabled = false;
     btnTune.textContent = "튜닝 시작";
