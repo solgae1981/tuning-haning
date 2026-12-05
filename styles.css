@@ -67,10 +67,22 @@ body {
 
 .app-title {
   margin: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
   font-size: 1.9rem;
   font-weight: 800;
   letter-spacing: -0.02em;
   color: var(--text);
+}
+
+.brand-symbol {
+  height: 1.15em;
+  width: auto;
+  flex-shrink: 0;
+  color: currentColor;
+  display: block;
 }
 
 .app-subtitle {
