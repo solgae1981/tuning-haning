@@ -81,6 +81,7 @@
   let outputLimiter = null;
   const rawClipCache = new Map();
   const decodedClipCache = new Map();
+  const refBufferCache = new Map();
   let preloadPromise = null;
 
   // Open-string playback state
@@ -157,6 +158,7 @@
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
       decodedClipCache.clear();
+      refBufferCache.clear();
       outputLimiter = audioCtx.createDynamicsCompressor();
       outputLimiter.threshold.value = -3;
       outputLimiter.knee.value = 6;
@@ -248,8 +250,19 @@
     }
   }
 
+  // Deterministic PRNG (Mulberry32) so each string always produces a consistent timbre
+  function createSeededRandom(seed) {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
   // ---- Karplus-Strong Plucked Guitar String Synthesis (Acoustic & Electric) ----
-  function createPluckedStringBuffer(ctx, freq, durationSec, instrument) {
+  function createPluckedStringBuffer(ctx, freq, durationSec, instrument, stringNum = 1) {
     const sr = ctx.sampleRate;
     const totalSamples = Math.floor(sr * durationSec);
     const buf = ctx.createBuffer(1, totalSamples, sr);
@@ -266,11 +279,12 @@
     const ringLen = delayInt + 4;
     const ring = new Float32Array(ringLen);
 
-    // Initial pluck noise excitation shaped by instrument character
+    // Deterministic initial pluck noise excitation shaped by instrument character
+    const rand = createSeededRandom((Math.imul(stringNum, 2654435761) ^ 0x9e3779b9) >>> 0);
     let prevNoise = 0;
     const smoothCoeff = instrument === "acoustic" ? 0.55 : 0.35;
     for (let i = 0; i < ringLen; i++) {
-      const white = Math.random() * 2 - 1;
+      const white = rand() * 2 - 1;
       prevNoise = prevNoise * smoothCoeff + white * (1 - smoothCoeff);
       ring[i] = prevNoise;
     }
@@ -281,6 +295,15 @@
     mean /= ringLen;
     for (let i = 0; i < ringLen; i++) ring[i] -= mean;
 
+    // Gentle circular smoothing pass softens sharp initial pick click and ring wrap discontinuity
+    const smoothed = new Float32Array(ringLen);
+    for (let i = 0; i < ringLen; i++) {
+      const prev = ring[(i - 1 + ringLen) % ringLen];
+      const next = ring[(i + 1) % ringLen];
+      smoothed[i] = 0.25 * prev + 0.5 * ring[i] + 0.25 * next;
+    }
+    ring.set(smoothed);
+
     // Electric pickup comb flavor (softens certain harmonics like a neck/middle pickup)
     if (instrument === "electric") {
       const pickupOffset = Math.max(1, Math.round(delayInt * 0.22));
@@ -290,6 +313,12 @@
       }
     }
 
+    // Re-center excitation after shaping
+    mean = 0;
+    for (let i = 0; i < ringLen; i++) mean += ring[i];
+    mean /= ringLen;
+    for (let i = 0; i < ringLen; i++) ring[i] -= mean;
+
     // Damping factor tuned by string pitch so low & high strings both ring naturally
     const baseDecay = instrument === "acoustic" ? 0.9968 : 0.9982;
     const pitchComp = Math.pow(freq / 110, 0.22);
@@ -298,6 +327,9 @@
     let writeIdx = 0;
     let prevOut = 0;
     let lpState = 0;
+
+    // Soft 18ms raised-cosine attack for a gentler pluck onset
+    const attackSamples = Math.floor(sr * 0.018);
 
     // Smooth fade-out on final 250ms so each note clearly stops before the 3-second pause
     const fadeSamples = Math.floor(sr * 0.25);
@@ -326,9 +358,10 @@
         sample = Math.tanh(sample * 1.15);
       }
 
-      // Gentle 4ms attack anti-click
-      if (i < sr * 0.004) {
-        sample *= i / (sr * 0.004);
+      // Soft raised-cosine attack envelope
+      if (i < attackSamples) {
+        const t = i / attackSamples;
+        sample *= 0.5 * (1 - Math.cos(Math.PI * t));
       }
 
       // Clean fade-out at end of note
@@ -357,14 +390,25 @@
     return buf;
   }
 
+  function getOpenStringBuffer(ctx, stringInfo, instrument) {
+    const key = `${instrument}:${stringInfo.num}:${ctx.sampleRate}`;
+    let buffer = refBufferCache.get(key);
+    if (!buffer) {
+      buffer = createPluckedStringBuffer(
+        ctx,
+        stringInfo.freq,
+        REF_NOTE_DURATION_SEC,
+        instrument,
+        stringInfo.num
+      );
+      refBufferCache.set(key, buffer);
+    }
+    return buffer;
+  }
+
   function playSingleOpenString(stringInfo) {
     const ctx = ensureAudioContext();
-    const buffer = createPluckedStringBuffer(
-      ctx,
-      stringInfo.freq,
-      REF_NOTE_DURATION_SEC,
-      selectedInstrument
-    );
+    const buffer = getOpenStringBuffer(ctx, stringInfo, selectedInstrument);
 
     const src = ctx.createBufferSource();
     src.buffer = buffer;
@@ -403,7 +447,7 @@
       }
     };
 
-    src.start();
+    src.start(ctx.currentTime + 0.015);
   }
 
   function stopReferenceSequence(silentStatus = false) {
@@ -820,6 +864,7 @@
     audioCtx = null;
     outputLimiter = null;
     decodedClipCache.clear();
+    refBufferCache.clear();
     try {
       oldCtx.close().catch(() => {});
     } catch (_) {}
