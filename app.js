@@ -19,11 +19,17 @@
   const IN_TUNE_CENTS = 6.0;
   const MIN_DETECT_HZ = 48;
   const MAX_DETECT_HZ = 520;
-  const YIN_THRESHOLD = 0.16;
+  const YIN_THRESHOLD = 0.22;
 
   // Initial short-window analysis timings (ms)
-  const ATTACK_SKIP_MS = 65;
+  const ATTACK_SKIP_MS = 50;
   const COLLECT_WINDOW_MS = 240;
+  const COLLECT_MIN_FRAMES = 4;
+  const COLLECT_MAX_SPREAD = 0.028;
+  const COLLECT_CONSISTENCY_RATIO = 0.65;
+  const COLLECT_MIN_CLARITY = 0.78;
+  const SOFT_ONSET_CLARITY = 0.84;
+  const SOFT_ONSET_REQUIRED_HITS = 2;
   const FEEDBACK_COOLDOWN_MS = 380;
   const QUIET_REARM_MS = 80;
 
@@ -35,13 +41,15 @@
   const INSTRUMENT_PROFILES = {
     acoustic: {
       label: "통기타",
-      onsetRms: 0.013,
-      quietRms: 0.006,
+      onsetRms: 0.0055,
+      softRms: 0.0032,
+      quietRms: 0.0025,
     },
     electric: {
       label: "일렉기타",
-      onsetRms: 0.0085,
-      quietRms: 0.004,
+      onsetRms: 0.0038,
+      softRms: 0.0022,
+      quietRms: 0.0018,
     },
   };
 
@@ -106,7 +114,9 @@
   let detectorState = "IDLE";
   let stateEnteredAt = 0;
   let collectedPitches = [];
-  let noiseFloor = 0.004;
+  let softPitchSamples = [];
+  let lastSoftPitch = 0;
+  let noiseFloor = 0.001;
   let prevRms = 0;
   let minRmsSinceDecay = 1;
   let quietSince = 0;
@@ -580,14 +590,22 @@
       cmndf[tau] = runningSum > 0 ? (sum * tau) / runningSum : 1;
     }
 
-    // Step 3: Find first local minimum below YIN_THRESHOLD
+    // Step 3: Find the true minimum across the first contiguous valley below YIN_THRESHOLD.
+    // Scanning the whole below-threshold valley avoids stopping early on small left-slope
+    // noise ripples (which otherwise cause a systematic sharp pitch bias on soft plucks).
     let tauEstimate = -1;
     for (let tau = minTau; tau <= maxTau; tau++) {
       if (cmndf[tau] < YIN_THRESHOLD) {
-        while (tau + 1 <= maxTau && cmndf[tau + 1] < cmndf[tau]) {
+        let bestTau = tau;
+        let bestVal = cmndf[tau];
+        while (tau + 1 <= maxTau && cmndf[tau + 1] < YIN_THRESHOLD) {
           tau++;
+          if (cmndf[tau] < bestVal) {
+            bestVal = cmndf[tau];
+            bestTau = tau;
+          }
         }
-        tauEstimate = tau;
+        tauEstimate = bestTau;
         break;
       }
     }
@@ -618,14 +636,14 @@
       }
     }
 
-    // Step 5: Parabolic interpolation for sub-sample precision
+    // Step 5: Parabolic interpolation on diff[] (unbiased per YIN paper) for sub-sample precision
     let betterTau = tauEstimate;
     if (tauEstimate > 1 && tauEstimate < maxTau) {
-      const s0 = cmndf[tauEstimate - 1];
-      const s1 = cmndf[tauEstimate];
-      const s2 = cmndf[tauEstimate + 1];
+      const s0 = diff[tauEstimate - 1];
+      const s1 = diff[tauEstimate];
+      const s2 = diff[tauEstimate + 1];
       const denom = 2 * (2 * s1 - s2 - s0);
-      if (Math.abs(denom) > 1e-9) {
+      if (Math.abs(denom) > 1e-9 && s1 <= s0 && s1 <= s2) {
         betterTau = tauEstimate + (s2 - s0) / denom;
       }
     }
@@ -749,6 +767,19 @@
     src.start();
   }
 
+  function resetSoftOnset() {
+    softPitchSamples = [];
+    lastSoftPitch = 0;
+  }
+
+  function updateNoiseFloor(rms, riseAlpha = 0.015) {
+    if (rms < noiseFloor) {
+      noiseFloor = Math.max(0.0005, noiseFloor * 0.92 + rms * 0.08);
+    } else {
+      noiseFloor = noiseFloor * (1 - riseAlpha) + rms * riseAlpha;
+    }
+  }
+
   // ---- Real-time Pluck Analysis Loop ----
   function analyzeFrame() {
     if (!isTuning || !analyser || !timeDomainBuf || !audioCtx) return;
@@ -757,23 +788,50 @@
     const rms = computeRms(timeDomainBuf);
     const now = performance.now();
     const profile = INSTRUMENT_PROFILES[selectedInstrument];
-    const triggerThreshold = Math.max(profile.onsetRms, noiseFloor * 2.8);
-    const quietThreshold = Math.max(profile.quietRms, noiseFloor * 1.6);
+    const triggerThreshold = Math.max(profile.onsetRms, noiseFloor * 2.1);
+    const softThreshold = Math.max(profile.softRms, noiseFloor * 1.65);
+    const quietThreshold = Math.max(profile.quietRms, noiseFloor * 1.35);
 
     switch (detectorState) {
       case "IDLE": {
-        if (rms < triggerThreshold * 0.75) {
-          noiseFloor = noiseFloor * 0.96 + rms * 0.04;
-        }
         if (rms >= triggerThreshold) {
+          resetSoftOnset();
           detectorState = "ATTACK_SKIP";
           stateEnteredAt = now;
+        } else if (rms >= softThreshold) {
+          // Pitch-assisted detection for gently plucked strings below hard onset threshold
+          const detected = detectPitchYIN(timeDomainBuf, audioCtx.sampleRate);
+          if (detected && detected.clarity >= SOFT_ONSET_CLARITY) {
+            if (
+              softPitchSamples.length === 0 ||
+              Math.abs(detected.freq - lastSoftPitch) / lastSoftPitch <= COLLECT_MAX_SPREAD
+            ) {
+              softPitchSamples.push(detected.freq);
+            } else {
+              softPitchSamples = [detected.freq];
+            }
+            lastSoftPitch = detected.freq;
+
+            if (softPitchSamples.length >= SOFT_ONSET_REQUIRED_HITS) {
+              collectedPitches = softPitchSamples.slice();
+              resetSoftOnset();
+              detectorState = "COLLECTING";
+              stateEnteredAt = now;
+            }
+          } else {
+            // Unpitched ambient sound: reset soft onset and let noiseFloor adapt
+            resetSoftOnset();
+            updateNoiseFloor(rms, 0.04);
+          }
+        } else {
+          resetSoftOnset();
+          updateNoiseFloor(rms, 0.015);
         }
         break;
       }
 
       case "ATTACK_SKIP": {
-        if (rms < quietThreshold * 0.75) {
+        if (rms < quietThreshold * 0.65) {
           // Very short tap/click, not a ringing guitar string
           detectorState = "IDLE";
           break;
@@ -787,22 +845,25 @@
       }
 
       case "COLLECTING": {
-        if (rms >= quietThreshold * 0.75) {
+        if (rms >= quietThreshold * 0.65) {
           const detected = detectPitchYIN(timeDomainBuf, audioCtx.sampleRate);
-          if (detected && detected.clarity >= 0.82) {
+          if (detected && detected.clarity >= COLLECT_MIN_CLARITY) {
             collectedPitches.push(detected.freq);
           }
         }
 
         if (now - stateEnteredAt >= COLLECT_WINDOW_MS) {
-          if (collectedPitches.length >= 5) {
+          if (collectedPitches.length >= COLLECT_MIN_FRAMES) {
             const rawMedian = median(collectedPitches);
             // Guitar strings hold a steady pitch; tighten spread to reject speech/VoiceOver
             const consistent = collectedPitches.filter(
-              (f) => Math.abs(f - rawMedian) / rawMedian <= 0.035
+              (f) => Math.abs(f - rawMedian) / rawMedian <= COLLECT_MAX_SPREAD
             );
 
-            if (consistent.length >= 5 && consistent.length / collectedPitches.length >= 0.6) {
+            if (
+              consistent.length >= COLLECT_MIN_FRAMES &&
+              consistent.length / collectedPitches.length >= COLLECT_CONSISTENCY_RATIO
+            ) {
               const finalFreq = median(consistent);
               const result = classifyFrequency(finalFreq);
               const visual = formatVisualTuningResult(result);
@@ -834,18 +895,20 @@
         }
 
         if (rms < quietThreshold) {
-          noiseFloor = noiseFloor * 0.96 + rms * 0.04;
+          updateNoiseFloor(rms, 0.025);
           if (quietSince === 0) {
             quietSince = now;
           } else if (now - quietSince >= QUIET_REARM_MS) {
+            resetSoftOnset();
             detectorState = "IDLE";
             quietSince = 0;
           }
         } else {
           quietSince = 0;
-          // Allow re-plucking a still-ringing string if a sharp new attack is detected
-          const freshPluckThreshold = Math.max(triggerThreshold, minRmsSinceDecay * 2.2);
-          if (rms >= freshPluckThreshold && rms > prevRms * 1.45) {
+          // Allow re-plucking a still-ringing string if a clear new attack is detected
+          const freshPluckThreshold = Math.max(triggerThreshold, minRmsSinceDecay * 1.9);
+          if (rms >= freshPluckThreshold && rms > prevRms * 1.22) {
+            resetSoftOnset();
             detectorState = "ATTACK_SKIP";
             stateEnteredAt = now;
           }
@@ -939,7 +1002,7 @@
 
       highpassFilter = ctx.createBiquadFilter();
       highpassFilter.type = "highpass";
-      highpassFilter.frequency.value = 45;
+      highpassFilter.frequency.value = 55;
 
       lowpassFilter = ctx.createBiquadFilter();
       lowpassFilter.type = "lowpass";
@@ -957,9 +1020,10 @@
 
       isTuning = true;
       detectorState = "IDLE";
-      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.5;
+      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.4;
       prevRms = 0;
       collectedPitches = [];
+      resetSoftOnset();
 
       btnTune.disabled = false;
       btnTune.textContent = "중지하기";
@@ -996,6 +1060,7 @@
 
   function stopTuning(silentStatus = false) {
     isTuning = false;
+    resetSoftOnset();
 
     if (rafId !== null) {
       cancelAnimationFrame(rafId);
@@ -1177,7 +1242,8 @@
       card.classList.toggle("is-selected", card.dataset.instrumentCard === value);
     }
     if (isTuning) {
-      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.5;
+      noiseFloor = INSTRUMENT_PROFILES[selectedInstrument].quietRms * 0.4;
+      resetSoftOnset();
     }
   }
 
