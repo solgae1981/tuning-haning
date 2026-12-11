@@ -48,6 +48,13 @@ body {
     max(24px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
 }
 
+@media (display-mode: standalone) {
+  body {
+    min-height: 100vh;
+    padding-bottom: max(36px, env(safe-area-inset-bottom));
+  }
+}
+
 .app {
   width: 100%;
   max-width: 440px;

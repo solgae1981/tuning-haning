@@ -1174,7 +1174,7 @@
     return ok;
   }
 
-  const SOLGAE_APPS_SCRIPT_URL = "https://solgae1981.github.io/solgae-apps/showcase.js";
+  const SOLGAE_APPS_SCRIPT_URL = "https://solgae1981.github.io/solgae-apps/showcase.js?v=1.1.0";
   let solgaeAppsScriptPromise = null;
   let appsReturnTarget = "main";
 
