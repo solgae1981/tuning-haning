@@ -1297,7 +1297,81 @@
   window.addEventListener("pagehide", () => {
     if (isTuning) stopTuning(true);
     if (isPlayingReference) stopReferenceSequence(true);
+    sendClosingBeacon();
   });
+
+  // ---- Local server bridge (only active when served by local server.py) ----
+  const btnShutdownServer = document.getElementById("btn-shutdown-server");
+  const shutdownStatusEl = document.getElementById("shutdown-status");
+  let localServerActive = false;
+  let localHeartbeatTimer = null;
+  let localClosingSent = false;
+
+  function stopLocalHeartbeat() {
+    if (localHeartbeatTimer !== null) {
+      window.clearInterval(localHeartbeatTimer);
+      localHeartbeatTimer = null;
+    }
+  }
+
+  function sendClosingBeacon() {
+    if (!localServerActive || localClosingSent) return;
+    localClosingSent = true;
+    stopLocalHeartbeat();
+    try {
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon("/closing", "");
+      } else {
+        fetch("/closing", { method: "POST", keepalive: true }).catch(() => {});
+      }
+    } catch (_) {
+      // Ignore
+    }
+  }
+
+  function initLocalServerBridge() {
+    const loc = window.location;
+    if (!loc || (loc.protocol !== "http:" && loc.protocol !== "https:")) return;
+    if (loc.hostname !== "127.0.0.1" && loc.hostname !== "localhost") return;
+
+    fetch("/health", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data || data.app !== "tuning-haning") return;
+        localServerActive = true;
+        if (btnShutdownServer) {
+          btnShutdownServer.hidden = false;
+        }
+        localHeartbeatTimer = window.setInterval(() => {
+          if (!localServerActive) return;
+          fetch("/heartbeat", { method: "POST", cache: "no-store" }).catch(() => {});
+        }, 10000);
+        window.addEventListener("beforeunload", sendClosingBeacon);
+      })
+      .catch(() => {
+        // Static hosting environment: keep local shutdown button hidden
+      });
+  }
+
+  if (btnShutdownServer) {
+    btnShutdownServer.addEventListener("click", () => {
+      if (!localServerActive) return;
+      if (isTuning) stopTuning(true);
+      if (isPlayingReference) stopReferenceSequence(true);
+      localServerActive = false;
+      localClosingSent = true;
+      stopLocalHeartbeat();
+
+      btnShutdownServer.disabled = true;
+      if (shutdownStatusEl) {
+        shutdownStatusEl.hidden = false;
+        shutdownStatusEl.textContent = "로컬 서버를 종료했습니다. 이제 창을 닫으셔도 됩니다.";
+      }
+      fetch("/shutdown", { method: "POST", keepalive: true }).catch(() => {});
+    });
+  }
+
+  initLocalServerBridge();
 
   // Register Service Worker and auto-reload once when a newer version takes over
   if ("serviceWorker" in navigator) {

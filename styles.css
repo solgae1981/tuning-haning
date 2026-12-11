@@ -500,6 +500,25 @@ body {
   color: #fca5a5;
 }
 
+.footer-shutdown-btn {
+  margin-top: 4px;
+  min-height: 48px;
+  font-size: 0.96rem;
+}
+
+.footer-shutdown-btn[hidden],
+.shutdown-note[hidden] {
+  display: none !important;
+}
+
+.shutdown-note {
+  margin: 0;
+  text-align: center;
+  font-size: 0.9rem;
+  color: var(--text-muted);
+  word-break: keep-all;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .visual-indicator::before,
   .tune-visual::before {

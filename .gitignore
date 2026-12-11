@@ -1,5 +1,10 @@
 .DS_Store
+__pycache__/
+*.pyc
+error.log
 backup/
+server.py
+튜닝하닝.app/
 개발노트.txt
 '튜닝하닝' 개발 아이디어.txt
 관련 문서들/
