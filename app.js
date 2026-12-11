@@ -72,6 +72,9 @@
   const btnInfo = document.getElementById("btn-info");
   const infoPanel = document.getElementById("info-panel");
   const infoTitle = document.getElementById("info-title");
+  const btnSolgaeApps = document.getElementById("btn-solgae-apps");
+  const appsPanel = document.getElementById("apps-panel");
+  const solgaeAppsContainer = document.getElementById("solgae-apps-container");
   const btnCopyEmail = document.getElementById("btn-copy-email");
   const btnCloseInfo = document.getElementById("btn-close-info");
   const copyStatus = document.getElementById("copy-status");
@@ -1171,8 +1174,118 @@
     return ok;
   }
 
+  const SOLGAE_APPS_SCRIPT_URL = "https://solgae1981.github.io/solgae-apps/showcase.js";
+  let solgaeAppsScriptPromise = null;
+  let appsReturnTarget = "main";
+
+  function loadSolgaeAppsScript() {
+    if (window.SolgaeApps && typeof window.SolgaeApps.render === "function") {
+      return Promise.resolve(window.SolgaeApps);
+    }
+    if (solgaeAppsScriptPromise) return solgaeAppsScriptPromise;
+    solgaeAppsScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = SOLGAE_APPS_SCRIPT_URL;
+      script.async = true;
+      script.onload = () => {
+        if (window.SolgaeApps && typeof window.SolgaeApps.render === "function") {
+          resolve(window.SolgaeApps);
+        } else {
+          solgaeAppsScriptPromise = null;
+          reject(new Error("SolgaeApps renderer missing"));
+        }
+      };
+      script.onerror = () => {
+        solgaeAppsScriptPromise = null;
+        reject(new Error("Failed to load showcase.js"));
+      };
+      document.head.appendChild(script);
+    });
+    return solgaeAppsScriptPromise;
+  }
+
+  function updateAppsHash(showApps) {
+    const nextHash = showApps ? "#apps" : "";
+    const curHash = window.location.hash || "";
+    if (curHash === nextHash) return;
+    try {
+      if (nextHash) {
+        history.pushState(null, "", nextHash);
+      } else {
+        history.pushState(null, "", window.location.pathname + window.location.search);
+      }
+    } catch (_) {
+      if (nextHash) {
+        window.location.hash = nextHash;
+      }
+    }
+  }
+
+  function openAppsPanel({ fromInfo = false, updateHash = true, moveFocus = true } = {}) {
+    if (!appsPanel || !solgaeAppsContainer) return;
+    if (isTuning) stopTuning(true);
+    if (isPlayingReference) stopReferenceSequence(true);
+    appsReturnTarget = fromInfo ? "info" : "main";
+    if (mainControls) mainControls.hidden = true;
+    if (infoPanel) infoPanel.hidden = true;
+    appsPanel.hidden = false;
+    window.scrollTo({ top: 0 });
+    if (updateHash) updateAppsHash(true);
+
+    loadSolgaeAppsScript()
+      .then((api) =>
+        api.render(solgaeAppsContainer, {
+          appId: "tuning-haning",
+          closeLabel: "닫기",
+          onClose: () => closeAppsPanel({ updateHash: true }),
+        })
+      )
+      .then((headingEl) => {
+        if (moveFocus && headingEl && typeof headingEl.focus === "function") {
+          headingEl.focus();
+        }
+      })
+      .catch(() => {
+        solgaeAppsContainer.innerHTML = "";
+        const h2 = document.createElement("h2");
+        h2.className = "info-title";
+        h2.tabIndex = -1;
+        h2.textContent = "'솔개의 공방' 소개 페이지";
+        const p = document.createElement("p");
+        p.className = "info-paragraph";
+        p.textContent = "프로그램 목록을 불러오지 못했습니다. 인터넷 연결 상태를 확인한 뒤 다시 시도해 주세요.";
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "info-action-btn";
+        closeBtn.textContent = "닫기";
+        closeBtn.addEventListener("click", () => closeAppsPanel({ updateHash: true }));
+        solgaeAppsContainer.appendChild(h2);
+        solgaeAppsContainer.appendChild(p);
+        solgaeAppsContainer.appendChild(closeBtn);
+        if (moveFocus) h2.focus();
+      });
+  }
+
+  function closeAppsPanel({ updateHash = true } = {}) {
+    if (!appsPanel) return;
+    appsPanel.hidden = true;
+    if (updateHash) updateAppsHash(false);
+    if (appsReturnTarget === "info" && infoPanel) {
+      if (mainControls) mainControls.hidden = true;
+      infoPanel.hidden = false;
+      window.scrollTo({ top: 0 });
+      if (btnSolgaeApps) btnSolgaeApps.focus();
+    } else {
+      if (infoPanel) infoPanel.hidden = true;
+      if (mainControls) mainControls.hidden = false;
+      window.scrollTo({ top: 0 });
+      if (btnInfo) btnInfo.focus();
+    }
+  }
+
   function setInfoPanelOpen(open) {
     if (!mainControls || !infoPanel) return;
+    if (appsPanel) appsPanel.hidden = true;
     if (open) {
       if (isTuning) stopTuning(true);
       if (isPlayingReference) stopReferenceSequence(true);
@@ -1199,6 +1312,12 @@
     });
   }
 
+  if (btnSolgaeApps) {
+    btnSolgaeApps.addEventListener("click", () => {
+      openAppsPanel({ fromInfo: true, updateHash: true, moveFocus: true });
+    });
+  }
+
   if (btnCloseInfo) {
     btnCloseInfo.addEventListener("click", () => {
       setInfoPanelOpen(false);
@@ -1206,10 +1325,29 @@
   }
 
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && infoPanel && !infoPanel.hidden) {
-      setInfoPanelOpen(false);
+    if (event.key === "Escape") {
+      if (appsPanel && !appsPanel.hidden) {
+        closeAppsPanel({ updateHash: true });
+      } else if (infoPanel && !infoPanel.hidden) {
+        setInfoPanelOpen(false);
+      }
     }
   });
+
+  function syncAppsRouteFromHash(moveFocus) {
+    const isAppsHash = (window.location.hash || "").trim().toLowerCase() === "#apps";
+    if (isAppsHash) {
+      if (appsPanel && appsPanel.hidden) {
+        openAppsPanel({ fromInfo: false, updateHash: false, moveFocus });
+      }
+    } else if (appsPanel && !appsPanel.hidden) {
+      closeAppsPanel({ updateHash: false });
+    }
+  }
+
+  window.addEventListener("hashchange", () => syncAppsRouteFromHash(true));
+  window.addEventListener("popstate", () => syncAppsRouteFromHash(true));
+  syncAppsRouteFromHash(false);
 
   if (btnCopyEmail) {
     btnCopyEmail.addEventListener("click", async () => {

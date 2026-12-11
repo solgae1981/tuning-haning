@@ -1,4 +1,4 @@
-const CACHE_NAME = "tuninghaning-v7";
+const CACHE_NAME = "tuninghaning-v8";
 const MEDIA_ASSETS = [
   "./audio/s6_low.mp3",
   "./audio/s6_high.mp3",
